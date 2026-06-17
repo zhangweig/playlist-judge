@@ -1,24 +1,26 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import SongInput from "@/components/SongInput";
+import SongInput, { InputMode } from "@/components/SongInput";
 import ResultCard from "@/components/ResultCard";
 import { analyzePlaylist, PlaylistAnalysis } from "@/lib/analyzePlaylist";
 
 export default function Home() {
   const [analysis, setAnalysis] = useState<PlaylistAnalysis | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [mode, setMode] = useState<InputMode>("text");
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
+  /** 文本模式：直接分析 */
   const handleSubmit = useCallback((text: string) => {
+    setFetchError(null);
     setIsAnalyzing(true);
 
-    // 模拟短暂的延迟，让动画有时间展示
     setTimeout(() => {
       const result = analyzePlaylist(text);
       setAnalysis(result);
       setIsAnalyzing(false);
 
-      // 滚动到结果
       setTimeout(() => {
         window.scrollTo({
           top: document.body.scrollHeight,
@@ -28,8 +30,56 @@ export default function Home() {
     }, 800);
   }, []);
 
+  /** URL 模式：先抓取再分析 */
+  const handleUrlSubmit = useCallback(async (url: string) => {
+    setFetchError(null);
+    setIsAnalyzing(true);
+
+    try {
+      const res = await fetch(
+        `/api/fetch-playlist?url=${encodeURIComponent(url)}`
+      );
+      const data = await res.json();
+
+      if (!data.success) {
+        setFetchError(data.error || "获取歌单失败，请检查链接是否正确");
+        setIsAnalyzing(false);
+        return;
+      }
+
+      // 将歌曲列表转为文本格式喂给分析引擎
+      const text = data.songs
+        .map((s: { artist: string; title: string }) => `${s.artist} - ${s.title}`)
+        .join("\n");
+
+      if (!text.trim()) {
+        setFetchError("歌单是空的，里面没有歌曲");
+        setIsAnalyzing(false);
+        return;
+      }
+
+      // 短暂延迟让动画展示
+      setTimeout(() => {
+        const result = analyzePlaylist(text);
+        setAnalysis(result);
+        setIsAnalyzing(false);
+
+        setTimeout(() => {
+          window.scrollTo({
+            top: document.body.scrollHeight,
+            behavior: "smooth",
+          });
+        }, 100);
+      }, 600);
+    } catch {
+      setFetchError("网络错误，请稍后重试");
+      setIsAnalyzing(false);
+    }
+  }, []);
+
   const handleReset = useCallback(() => {
     setAnalysis(null);
+    setFetchError(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
@@ -79,10 +129,17 @@ export default function Home() {
       {/* ======== Main Content ======== */}
       <main className="flex-1 w-full px-4 pb-16">
         {!analysis && !isAnalyzing && (
-          <SongInput onSubmit={handleSubmit} isAnalyzing={false} />
+          <SongInput
+            onSubmit={handleSubmit}
+            onUrlSubmit={handleUrlSubmit}
+            isAnalyzing={false}
+            mode={mode}
+            onModeChange={setMode}
+            fetchError={fetchError}
+          />
         )}
 
-        {isAnalyzing && (
+        {isAnalyzing && mode === "text" && (
           <div className="w-full max-w-lg mx-auto flex flex-col items-center justify-center py-20 animate-fade-in">
             {/* 分析动画 */}
             <div className="relative w-20 h-20 mb-6">
@@ -111,6 +168,35 @@ export default function Home() {
           </div>
         )}
 
+        {isAnalyzing && mode === "url" && (
+          <div className="w-full max-w-lg mx-auto flex flex-col items-center justify-center py-20 animate-fade-in">
+            {/* 抓取动画 */}
+            <div className="relative w-20 h-20 mb-6">
+              <div
+                className="absolute inset-0 rounded-full border-2 border-neon-cyan/30 
+                            animate-ping"
+              />
+              <div
+                className="absolute inset-2 rounded-full border-2 border-neon-pink/40 
+                            animate-spin"
+                style={{ animationDuration: "3s" }}
+              />
+              <div
+                className="absolute inset-4 rounded-full bg-surface flex items-center justify-center"
+              >
+                <span className="text-2xl animate-pulse">🌐</span>
+              </div>
+            </div>
+
+            <p className="text-text-secondary text-sm font-mono mb-1">
+              正在抓取歌单数据...
+            </p>
+            <p className="text-muted/50 text-xs font-mono">
+              服务器端请求 · 正在解析 · 请稍候
+            </p>
+          </div>
+        )}
+
         {analysis && (
           <ResultCard analysis={analysis} onReset={handleReset} />
         )}
@@ -119,9 +205,9 @@ export default function Home() {
       {/* ======== Footer ======== */}
       <footer className="w-full max-w-lg mx-auto px-4 pb-8 text-center">
         <div className="flex items-center justify-center gap-3 text-[10px] text-muted/30 font-mono">
-          <span>PLAYLIST ROAST v0.1</span>
+          <span>PLAYLIST ROAST v0.2</span>
           <span className="text-muted/20">·</span>
-          <span>全部计算在浏览器完成</span>
+          <span>支持文本粘贴 & 网易云链接</span>
         </div>
       </footer>
     </div>
