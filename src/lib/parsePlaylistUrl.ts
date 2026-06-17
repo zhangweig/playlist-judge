@@ -2,7 +2,7 @@
  * 歌单链接解析器
  *
  * 支持：
- * - 网易云音乐歌单链接
+ * - 网易云音乐歌单链接（多种 API 策略兜底）
  * - 后续可扩展 QQ 音乐、纯文本链接等
  */
 
@@ -31,7 +31,7 @@ const NETEASE_PLAYLIST_PATTERNS = [
   /\/\/music\.163\.com\/#\/playlist\?id=(\d+)/,
   /\/\/music\.163\.com\/playlist\?(?:.*&)?id=(\d+)/,
   /\/\/music\.163\.com\/playlist\/(\d+)/,
-  /\/\/163cn\.tv\/[a-zA-Z0-9]+/,
+  /\/\/163cn\.tv\/([a-zA-Z0-9]+)/,
 ];
 
 export function extractPlaylistId(url: string): {
@@ -57,29 +57,24 @@ interface NetEaseTrack {
 }
 
 /**
- * 从 HTML 中提取歌单数据
- * 网易云在页面里埋了一个 <textarea id="song-list-pre-data">
+ * 公共请求头
  */
-function extractSongsFromHtml(html: string): NetEaseTrack[] | null {
-  // 匹配 <textarea id="song-list-pre-data"...>...内容...</textarea>
-  const preDataMatch = html.match(
-    /<textarea[^>]*id="song-list-pre-data"[^>]*>([^<]*)<\/textarea>/i
-  );
-  if (!preDataMatch?.[1]) return null;
-
-  try {
-    const raw = preDataMatch[1]; // HTML实体编码的JSON
-    const decoded = raw
-      .replace(/&quot;/g, '"')
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">")
-      .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)));
-    const data = JSON.parse(decoded);
-    return data?.track || data?.tracks || null;
-  } catch {
-    return null;
+function getHeaders(cookie?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+    Accept: "*/*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Accept-Encoding": "gzip, deflate, br",
+    Connection: "keep-alive",
+    Referer: "https://music.163.com/",
+    Origin: "https://music.163.com",
+  };
+  if (cookie) {
+    headers["Cookie"] = cookie;
   }
+  return headers;
 }
 
 /**
@@ -87,81 +82,184 @@ function extractSongsFromHtml(html: string): NetEaseTrack[] | null {
  */
 function formatTracks(tracks: NetEaseTrack[]): ParsedSongFromUrl[] {
   return tracks.map((t) => ({
-    artist: (t.ar || [])
-      .map((a) => a.name)
-      .join(" / "),
+    artist: (t.ar || []).map((a) => a.name).join(" / "),
     title: t.name,
   }));
 }
 
 /**
+ * 策略 1：经典 API（无需登录）
+ * GET https://music.163.com/api/playlist/detail?id=xxx
+ */
+async function tryLegacyApi(
+  playlistId: string
+): Promise<{ songs: ParsedSongFromUrl[]; playlistTitle: string } | null> {
+  try {
+    const res = await fetch(
+      `https://music.163.com/api/playlist/detail?id=${playlistId}`,
+      { headers: getHeaders() }
+    );
+    if (!res.ok) return null;
+
+    const data = await res.json();
+    if (data.code !== 200) {
+      console.log(
+        `[API v1] Returned code ${data.code}, ` +
+        `message: ${data.message || "none"}`
+      );
+      return null;
+    }
+
+    const playlist = data.result || data.playlist;
+    const tracks: NetEaseTrack[] = playlist?.tracks || [];
+    if (!tracks.length) return null;
+
+    return {
+      songs: formatTracks(tracks),
+      playlistTitle: playlist?.name || "网易云歌单",
+    };
+  } catch (e) {
+    console.log("[API v1] Error:", (e as Error).message);
+    return null;
+  }
+}
+
+/**
+ * 策略 2：新版 v6 API
+ * POST https://music.163.com/api/v6/playlist/detail
+ */
+async function tryV6Api(
+  playlistId: string
+): Promise<{ songs: ParsedSongFromUrl[]; playlistTitle: string } | null> {
+  try {
+    const res = await fetch(
+      "https://music.163.com/api/v6/playlist/detail",
+      {
+        method: "POST",
+        headers: {
+          ...getHeaders(),
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: `id=${playlistId}&n=1000`,
+      }
+    );
+    if (!res.ok) return null;
+
+    const data = await res.json();
+    if (data.code !== 200) {
+      console.log(
+        `[API v6] Returned code ${data.code}, ` +
+        `message: ${data.message || "none"}`
+      );
+      return null;
+    }
+
+    const playlist = data.playlist;
+    const tracks: NetEaseTrack[] = playlist?.tracks || [];
+    if (!tracks.length) return null;
+
+    return {
+      songs: formatTracks(tracks),
+      playlistTitle: playlist?.name || "网易云歌单",
+    };
+  } catch (e) {
+    console.log("[API v6] Error:", (e as Error).message);
+    return null;
+  }
+}
+
+/**
+ * 策略 3：页面 HTML 解析
+ * 部分旧版页面仍然有 song-list-pre-data
+ */
+async function tryHtmlParsing(
+  playlistId: string
+): Promise<{ songs: ParsedSongFromUrl[]; playlistTitle: string } | null> {
+  try {
+    const res = await fetch(
+      `https://music.163.com/playlist?id=${playlistId}`,
+      {
+        headers: getHeaders(),
+        redirect: "follow",
+      }
+    );
+    if (!res.ok) return null;
+
+    const html = await res.text();
+
+    // 尝试匹配 song-list-pre-data
+    const preDataMatch = html.match(
+      /<textarea[^>]*id="song-list-pre-data"[^>]*>([^<]*)<\/textarea>/i
+    );
+    if (preDataMatch?.[1]) {
+      const raw = preDataMatch[1];
+      const decoded = raw
+        .replace(/&quot;/g, '"')
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)));
+      const data = JSON.parse(decoded);
+      const tracks = data?.track || data?.tracks;
+      if (tracks?.length) {
+        return {
+          songs: formatTracks(tracks),
+          playlistTitle: "网易云歌单",
+        };
+      }
+    }
+
+    return null;
+  } catch (e) {
+    console.log("[HTML] Error:", (e as Error).message);
+    return null;
+  }
+}
+
+/**
  * 获取网易云歌单——主函数
  *
- * 策略：
- * 1. 先请求歌单页面 HTML，解析 <textarea id="song-list-pre-data">
- * 2. 如果 HTML 解析失败，尝试 API 接口
+ * 策略（按顺序尝试，任一成功即返回）：
+ * 1. 新版 v6 API（POST，成功率最高）
+ * 2. 经典 API（GET，兼容性好）
+ * 3. 页面 HTML 解析（兜底）
  */
 async function fetchNetEasePlaylist(
   playlistId: string
 ): Promise<{ songs: ParsedSongFromUrl[]; playlistTitle: string }> {
-  const headers = {
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "zh-CN,zh;q=0.9",
-  };
+  const strategies = [
+    { name: "v6", fn: () => tryV6Api(playlistId) },
+    { name: "legacy", fn: () => tryLegacyApi(playlistId) },
+    { name: "html", fn: () => tryHtmlParsing(playlistId) },
+  ];
 
-  // ======== 方案 1：解析 HTML 页面 ========
-  const pageUrl = `https://music.163.com/playlist?id=${playlistId}`;
-  console.log(`[Fetch] Fetching playlist page: ${pageUrl}`);
+  let lastError = "";
 
-  const pageRes = await fetch(pageUrl, { headers });
-  if (pageRes.ok) {
-    const html = await pageRes.text();
-    const tracks = extractSongsFromHtml(html);
-    if (tracks && tracks.length > 0) {
-      return {
-        songs: formatTracks(tracks),
-        playlistTitle: "网易云歌单",
-      };
+  for (const { name, fn } of strategies) {
+    try {
+      console.log(`[Fetch] Trying strategy: ${name}...`);
+      const result = await fn();
+      if (result && result.songs.length > 0) {
+        console.log(
+          `[Fetch] Strategy ${name} succeeded: ${result.songs.length} songs`
+        );
+        return result;
+      }
+      console.log(`[Fetch] Strategy ${name} returned no results`);
+    } catch (e) {
+      lastError = (e as Error).message;
+      console.log(`[Fetch] Strategy ${name} failed:`, lastError);
     }
-    console.log("[Fetch] HTML parsing returned no songs, falling back to API");
   }
 
-  // ======== 方案 2：API 接口 ========
-  const apiUrl = `https://music.163.com/api/playlist/detail?id=${playlistId}`;
-  console.log(`[Fetch] Trying API: ${apiUrl}`);
-
-  const apiRes = await fetch(apiUrl, {
-    headers: {
-      ...headers,
-      Referer: "https://music.163.com/",
-    },
-  });
-
-  if (!apiRes.ok) {
-    throw new Error(
-      `网易云 API 请求失败 (HTTP ${apiRes.status})`
-    );
-  }
-
-  const data = await apiRes.json();
-  if (data.code !== 200) {
-    throw new Error(`网易云 API 返回异常 (code: ${data.code})`);
-  }
-
-  const playlist = data.result || data.playlist;
-  const tracks: NetEaseTrack[] = playlist?.tracks || [];
-
-  if (!tracks.length) {
-    throw new Error("歌单是空的或者无法读取");
-  }
-
-  return {
-    songs: formatTracks(tracks),
-    playlistTitle: playlist?.name || "网易云歌单",
-  };
+  // 所有策略都失败了，给出友好提示
+  throw new Error(
+    "无法读取此歌单。可能原因：\n" +
+    "① 歌单未公开（请确保是公开歌单）\n" +
+    "② 服务器 IP 被网易云限制（境外服务器常见）\n" +
+    "③ 链接格式不正确\n\n" +
+    "建议：切换到「粘贴文本」模式，手动粘贴歌曲列表"
+  );
 }
 
 // ============================================================
@@ -170,7 +268,6 @@ async function fetchNetEasePlaylist(
 
 /**
  * 根据 URL 获取歌单歌曲列表
- * 返回可用于 analyzePlaylist 的文本格式
  */
 export async function fetchPlaylistFromUrl(
   url: string
